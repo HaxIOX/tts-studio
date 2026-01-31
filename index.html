@@ -1,0 +1,852 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>语音工具 - TTS & 格式转换</title>
+
+    <!-- React & ReactDOM -->
+    <script crossorigin src="https://unpkg.com/react@18/umd/react.production.min.js"></script>
+    <script crossorigin src="https://unpkg.com/react-dom@18/umd/react-dom.production.min.js"></script>
+
+    <!-- Babel for JSX -->
+    <script src="https://unpkg.com/@babel/standalone/babel.min.js"></script>
+
+    <!-- Tailwind CSS -->
+    <script src="https://cdn.tailwindcss.com"></script>
+
+    <!-- Lucide Icons -->
+    <script src="https://unpkg.com/lucide@latest"></script>
+
+    <style>
+        @import url('https://fonts.googleapis.com/css2?family=Noto+Sans+SC:wght@300;400;500;700&display=swap');
+
+        body {
+            font-family: 'Noto Sans SC', sans-serif;
+            background-color: #f3f4f6;
+            min-height: 100vh;
+        }
+
+        .glass-panel {
+            background: rgba(255, 255, 255, 0.95);
+            backdrop-filter: blur(10px);
+            border: 1px solid rgba(255, 255, 255, 0.2);
+        }
+
+        .range-slider::-webkit-slider-thumb {
+            -webkit-appearance: none;
+            appearance: none;
+            width: 16px;
+            height: 16px;
+            background: #3b82f6;
+            cursor: pointer;
+            border-radius: 50%;
+            margin-top: -6px;
+            box-shadow: 0 2px 6px rgba(59, 130, 246, 0.35);
+        }
+        .range-slider::-webkit-slider-runnable-track {
+            width: 100%;
+            height: 4px;
+            cursor: pointer;
+            background: #e2e8f0;
+            border-radius: 2px;
+        }
+
+        textarea::-webkit-scrollbar {
+            width: 8px;
+        }
+        textarea::-webkit-scrollbar-track {
+            background: #f1f1f1;
+            border-radius: 4px;
+        }
+        textarea::-webkit-scrollbar-thumb {
+            background: #cbd5e1;
+            border-radius: 4px;
+        }
+        textarea::-webkit-scrollbar-thumb:hover {
+            background: #94a3b8;
+        }
+
+        .tab-active {
+            background: white;
+            color: #1d4ed8;
+            box-shadow: 0 1px 2px rgba(0,0,0,0.06);
+        }
+
+        .drop-zone {
+            border: 2px dashed #cbd5e1;
+            transition: all 0.3s ease;
+        }
+        .drop-zone.dragover {
+            border-color: #3b82f6;
+            background: #eff6ff;
+        }
+    </style>
+</head>
+<body>
+    <div id="root"></div>
+
+    <script type="text/babel">
+        const { useState, useEffect, useRef } = React;
+
+        const API_BASE = '';
+
+        // CRC32 计算函数
+        const crc32 = (data) => {
+            const table = new Uint32Array(256);
+            for (let i = 0; i < 256; i++) {
+                let c = i;
+                for (let j = 0; j < 8; j++) {
+                    c = (c & 1) ? (0xEDB88320 ^ (c >>> 1)) : (c >>> 1);
+                }
+                table[i] = c;
+            }
+            let crc = 0xFFFFFFFF;
+            const bytes = data instanceof Uint8Array ? data : new TextEncoder().encode(data);
+            for (let i = 0; i < bytes.length; i++) {
+                crc = table[(crc ^ bytes[i]) & 0xFF] ^ (crc >>> 8);
+            }
+            return (crc ^ 0xFFFFFFFF) >>> 0;
+        };
+
+        // 主应用组件
+        const App = () => {
+            const [activeTab, setActiveTab] = useState('tts'); // tts | convert
+            const [voices, setVoices] = useState([]);
+            const [sampleRates, setSampleRates] = useState([]);
+            const [loading, setLoading] = useState(false);
+            const [message, setMessage] = useState({ type: '', text: '' });
+
+            // TTS 状态
+            const [text, setText] = useState('欢迎使用语音工具。这是一个基于 Edge TTS 的文字转语音工具，支持多种中文语音和采样率设置。');
+            const [selectedVoice, setSelectedVoice] = useState('zh-CN-XiaoxiaoNeural');
+            const [rate, setRate] = useState(0); // -50 到 +50
+            const [sampleRate, setSampleRate] = useState(24000);
+            const [outputFormat, setOutputFormat] = useState('mp3');
+
+            // 转换状态
+            const [convertFile, setConvertFile] = useState(null);
+            const [convertSampleRate, setConvertSampleRate] = useState(16000);
+
+            // PCM 播放状态
+            const [pcmFile, setPcmFile] = useState(null);
+            const [pcmSampleRate, setPcmSampleRate] = useState(16000);
+            const [isPlaying, setIsPlaying] = useState(false);
+            const audioCtxRef = useRef(null);
+            const sourceRef = useRef(null);
+
+            // 语音包打包状态
+            const [packClips, setPackClips] = useState([]); // [{file, clipId, data}]
+
+            // 加载配置
+            useEffect(() => {
+                fetch(`${API_BASE}/api/voices`)
+                    .then(res => res.json())
+                    .then(data => {
+                        setVoices(data.voices);
+                        setSampleRates(data.sampleRates);
+                    })
+                    .catch(err => {
+                        setMessage({ type: 'error', text: '加载配置失败，请确保后端服务已启动' });
+                    });
+            }, []);
+
+            useEffect(() => {
+                lucide.createIcons();
+            }, [activeTab, loading, isPlaying, packClips]);
+
+            // TTS 生成
+            const handleTTS = async () => {
+                if (!text.trim()) {
+                    setMessage({ type: 'error', text: '请输入文本内容' });
+                    return;
+                }
+
+                setLoading(true);
+                setMessage({ type: '', text: '' });
+
+                try {
+                    const response = await fetch(`${API_BASE}/api/tts`, {
+                        method: 'POST',
+                        headers: { 'Content-Type': 'application/json' },
+                        body: JSON.stringify({
+                            text: text.trim(),
+                            voice: selectedVoice,
+                            rate: rate >= 0 ? `+${rate}%` : `${rate}%`,
+                            sample_rate: sampleRate,
+                            format: outputFormat
+                        })
+                    });
+
+                    if (!response.ok) {
+                        const err = await response.json();
+                        throw new Error(err.error || '生成失败');
+                    }
+
+                    const blob = await response.blob();
+                    const url = URL.createObjectURL(blob);
+                    const a = document.createElement('a');
+                    a.href = url;
+                    a.download = `tts_${Date.now()}.${outputFormat}`;
+                    a.click();
+                    URL.revokeObjectURL(url);
+
+                    setMessage({ type: 'success', text: '音频生成成功！' });
+                } catch (err) {
+                    setMessage({ type: 'error', text: err.message });
+                } finally {
+                    setLoading(false);
+                }
+            };
+
+            // 文件转换
+            const handleConvert = async () => {
+                if (!convertFile) {
+                    setMessage({ type: 'error', text: '请选择要转换的文件' });
+                    return;
+                }
+
+                setLoading(true);
+                setMessage({ type: '', text: '' });
+
+                try {
+                    const formData = new FormData();
+                    formData.append('file', convertFile);
+                    formData.append('sample_rate', convertSampleRate);
+
+                    const response = await fetch(`${API_BASE}/api/convert`, {
+                        method: 'POST',
+                        body: formData
+                    });
+
+                    if (!response.ok) {
+                        const err = await response.json();
+                        throw new Error(err.error || '转换失败');
+                    }
+
+                    const blob = await response.blob();
+                    const url = URL.createObjectURL(blob);
+                    const a = document.createElement('a');
+                    a.href = url;
+                    a.download = `converted_${convertSampleRate}hz.pcm`;
+                    a.click();
+                    URL.revokeObjectURL(url);
+
+                    setMessage({ type: 'success', text: 'PCM 转换成功！' });
+                } catch (err) {
+                    setMessage({ type: 'error', text: err.message });
+                } finally {
+                    setLoading(false);
+                }
+            };
+
+            // 拖拽处理
+            const handleDrop = (e) => {
+                e.preventDefault();
+                e.currentTarget.classList.remove('dragover');
+                const file = e.dataTransfer.files[0];
+                if (file && file.type.includes('audio')) {
+                    setConvertFile(file);
+                }
+            };
+
+            const handleDragOver = (e) => {
+                e.preventDefault();
+                e.currentTarget.classList.add('dragover');
+            };
+
+            const handleDragLeave = (e) => {
+                e.currentTarget.classList.remove('dragover');
+            };
+
+            // PCM 播放
+            const playPCM = async () => {
+                if (!pcmFile) return;
+
+                // 停止之前的播放
+                stopPCM();
+
+                const arrayBuffer = await pcmFile.arrayBuffer();
+                const int16 = new Int16Array(arrayBuffer);
+                const float32 = new Float32Array(int16.length);
+                for (let i = 0; i < int16.length; i++) {
+                    float32[i] = int16[i] / 32768;
+                }
+
+                audioCtxRef.current = new AudioContext();
+                const buffer = audioCtxRef.current.createBuffer(1, float32.length, pcmSampleRate);
+                buffer.getChannelData(0).set(float32);
+
+                sourceRef.current = audioCtxRef.current.createBufferSource();
+                sourceRef.current.buffer = buffer;
+                sourceRef.current.connect(audioCtxRef.current.destination);
+                sourceRef.current.onended = () => setIsPlaying(false);
+                sourceRef.current.start();
+                setIsPlaying(true);
+            };
+
+            const stopPCM = () => {
+                if (sourceRef.current) {
+                    sourceRef.current.stop();
+                    sourceRef.current = null;
+                }
+                if (audioCtxRef.current) {
+                    audioCtxRef.current.close();
+                    audioCtxRef.current = null;
+                }
+                setIsPlaying(false);
+            };
+
+            // 语音包打包 - 添加文件
+            const handleAddPackFiles = async (files) => {
+                const newClips = [];
+                for (const file of files) {
+                    const data = new Uint8Array(await file.arrayBuffer());
+                    const baseName = file.name.replace(/\.[^.]+$/, '');
+                    newClips.push({
+                        id: Date.now() + Math.random(),
+                        file,
+                        clipId: baseName,
+                        data,
+                    });
+                }
+                setPackClips(prev => [...prev, ...newClips]);
+            };
+
+            // 更新 clipId
+            const updateClipId = (id, newClipId) => {
+                setPackClips(prev => prev.map(c => c.id === id ? {...c, clipId: newClipId} : c));
+            };
+
+            // 删除 clip
+            const removeClip = (id) => {
+                setPackClips(prev => prev.filter(c => c.id !== id));
+            };
+
+            // 生成语音包
+            const buildVoicePack = () => {
+                if (packClips.length === 0) {
+                    setMessage({ type: 'error', text: '请先添加 PCM 文件' });
+                    return;
+                }
+
+                // 检查 clipId 唯一性
+                const clipIds = packClips.map(c => c.clipId);
+                if (new Set(clipIds).size !== clipIds.length) {
+                    setMessage({ type: 'error', text: 'clipId 不能重复' });
+                    return;
+                }
+
+                const HEADER_SIZE = 52;  // 与设备端 voice_pack_header_t 一致
+                const ENTRY_SIZE = 16;
+                const entryCount = packClips.length;
+                const entriesSize = entryCount * ENTRY_SIZE;
+
+                // 计算总大小
+                let totalPcmSize = 0;
+                for (const clip of packClips) {
+                    totalPcmSize += clip.data.length;
+                }
+                const totalSize = HEADER_SIZE + entriesSize + totalPcmSize;
+
+                // 创建 buffer
+                const buffer = new ArrayBuffer(totalSize);
+                const view = new DataView(buffer);
+                const bytes = new Uint8Array(buffer);
+
+                // 写入 pack_header
+                let pos = 0;
+                // magic: 'VPCK'
+                view.setUint8(pos++, 0x56); // V
+                view.setUint8(pos++, 0x50); // P
+                view.setUint8(pos++, 0x43); // C
+                view.setUint8(pos++, 0x4B); // K
+                // version: 1
+                view.setUint16(pos, 1, true); pos += 2;
+                // header_size: HEADER_SIZE
+                view.setUint16(pos, HEADER_SIZE, true); pos += 2;
+                // entry_count
+                view.setUint32(pos, entryCount, true); pos += 4;
+                // entries_size
+                view.setUint32(pos, entriesSize, true); pos += 4;
+                // data_crc32 占位，稍后填充
+                const crcPos = pos;
+                view.setUint32(pos, 0, true); pos += 4;
+                // reserved[8] = 32 bytes
+                pos += 32;
+
+                // 写入 entries 和 pcm 数据
+                let pcmOffset = HEADER_SIZE + entriesSize;
+                const entriesStart = pos;
+
+                for (const clip of packClips) {
+                    const clipIdHash = crc32(clip.clipId);
+                    const clipCrc = crc32(clip.data);
+
+                    console.log(`Clip "${clip.clipId}" -> clip_id=0x${clipIdHash.toString(16).padStart(8, '0')}, offset=${pcmOffset}, len=${clip.data.length}`);
+
+                    // entry: clip_id, offset, length, crc32
+                    view.setUint32(pos, clipIdHash, true); pos += 4;
+                    view.setUint32(pos, pcmOffset, true); pos += 4;
+                    view.setUint32(pos, clip.data.length, true); pos += 4;
+                    view.setUint32(pos, clipCrc, true); pos += 4;
+
+                    // 写入 pcm 数据
+                    bytes.set(clip.data, pcmOffset);
+                    pcmOffset += clip.data.length;
+                }
+
+                // 计算并填充 data_crc32 (entries + pcm_blobs)
+                const dataForCrc = new Uint8Array(buffer, HEADER_SIZE);
+                const dataCrc = crc32(dataForCrc);
+                view.setUint32(crcPos, dataCrc, true);
+
+                // 下载
+                const blob = new Blob([buffer], { type: 'application/octet-stream' });
+                const url = URL.createObjectURL(blob);
+                const a = document.createElement('a');
+                a.href = url;
+                a.download = `voice_pack_${Date.now()}.bin`;
+                a.click();
+                URL.revokeObjectURL(url);
+
+                setMessage({ type: 'success', text: `语音包生成成功！共 ${entryCount} 个片段，${totalSize} 字节` });
+            };
+
+            return (
+                <div className="min-h-screen flex items-center justify-center p-4">
+                    <div className="glass-panel w-full max-w-4xl rounded-2xl shadow-2xl overflow-hidden">
+                        {/* Header */}
+                        <div className="bg-white/70 p-6 border-b border-gray-100">
+                            <div className="flex items-center gap-3">
+                                <div className="bg-blue-600 p-3 rounded-xl text-white">
+                                    <i data-lucide="mic-vocal" className="w-7 h-7"></i>
+                                </div>
+                                <div>
+                                    <h1 className="text-2xl font-bold text-gray-800">语音工具</h1>
+                                    <p className="text-gray-500 text-sm">文字转语音 / MP3 转 PCM</p>
+                                </div>
+                            </div>
+                        </div>
+
+                        {/* Tabs */}
+                        <div className="p-4 bg-white/70 border-b border-gray-100">
+                            <div className="flex bg-gray-100 rounded-xl p-1">
+                                <button
+                                    onClick={() => setActiveTab('tts')}
+                                    className={`flex-1 py-2.5 px-3 rounded-lg font-medium transition-all text-sm ${
+                                        activeTab === 'tts'
+                                            ? 'tab-active'
+                                            : 'text-gray-600 hover:bg-white/60'
+                                    }`}
+                                >
+                                    <i data-lucide="message-square-text" className="w-4 h-4 inline mr-1"></i>
+                                    文字转语音
+                                </button>
+                                <button
+                                    onClick={() => setActiveTab('convert')}
+                                    className={`flex-1 py-2.5 px-3 rounded-lg font-medium transition-all text-sm ${
+                                        activeTab === 'convert'
+                                            ? 'tab-active'
+                                            : 'text-gray-600 hover:bg-white/60'
+                                    }`}
+                                >
+                                    <i data-lucide="file-audio" className="w-4 h-4 inline mr-1"></i>
+                                    MP3 转 PCM
+                                </button>
+                                <button
+                                    onClick={() => setActiveTab('pack')}
+                                    className={`flex-1 py-2.5 px-3 rounded-lg font-medium transition-all text-sm ${
+                                        activeTab === 'pack'
+                                            ? 'tab-active'
+                                            : 'text-gray-600 hover:bg-white/60'
+                                    }`}
+                                >
+                                    <i data-lucide="package" className="w-4 h-4 inline mr-1"></i>
+                                    语音包打包
+                                </button>
+                            </div>
+                        </div>
+
+                        {/* Content */}
+                        <div className="p-6">
+                            {/* Message */}
+                            {message.text && (
+                                <div className={`mb-4 p-4 rounded-lg flex items-center gap-2 ${
+                                    message.type === 'error'
+                                        ? 'bg-red-50 text-red-700 border border-red-200'
+                                        : 'bg-green-50 text-green-700 border border-green-200'
+                                }`}>
+                                    <i data-lucide={message.type === 'error' ? 'alert-circle' : 'check-circle'}
+                                       className="w-5 h-5"></i>
+                                    {message.text}
+                                </div>
+                            )}
+
+                            {activeTab === 'tts' ? (
+                                /* TTS Panel */
+                                <div className="flex flex-col md:flex-row gap-6">
+                                    {/* Left: Controls */}
+                                    <div className="w-full md:w-1/3 space-y-5">
+                                        {/* Voice Select */}
+                                        <div>
+                                            <label className="text-xs font-semibold text-gray-500 uppercase tracking-wider block mb-2">
+                                                选择语音
+                                            </label>
+                                            <select
+                                                value={selectedVoice}
+                                                onChange={(e) => setSelectedVoice(e.target.value)}
+                                                className="w-full p-3 bg-white border border-gray-200 rounded-xl focus:outline-none focus:ring-2 focus:ring-blue-500 text-sm"
+                                            >
+                                                {voices.map((v) => (
+                                                    <option key={v.id} value={v.id}>{v.name}</option>
+                                                ))}
+                                            </select>
+                                        </div>
+
+                                        {/* Rate Slider */}
+                                        <div>
+                                            <div className="flex justify-between mb-2">
+                                                <label className="text-xs font-semibold text-gray-500 uppercase">语速</label>
+                                                <span className="text-xs font-medium text-blue-600">
+                                                    {rate >= 0 ? `+${rate}%` : `${rate}%`}
+                                                </span>
+                                            </div>
+                                            <input
+                                                type="range"
+                                                min="-50"
+                                                max="50"
+                                                step="5"
+                                                value={rate}
+                                                onChange={(e) => setRate(parseInt(e.target.value))}
+                                                className="range-slider w-full"
+                                            />
+                                            <div className="flex justify-between text-xs text-gray-400 mt-1">
+                                                <span>慢</span>
+                                                <span>正常</span>
+                                                <span>快</span>
+                                            </div>
+                                        </div>
+
+                                        {/* Sample Rate */}
+                                        <div>
+                                            <label className="text-xs font-semibold text-gray-500 uppercase tracking-wider block mb-2">
+                                                采样率
+                                            </label>
+                                            <select
+                                                value={sampleRate}
+                                                onChange={(e) => setSampleRate(parseInt(e.target.value))}
+                                                className="w-full p-3 bg-white border border-gray-200 rounded-xl focus:outline-none focus:ring-2 focus:ring-blue-500 text-sm"
+                                            >
+                                                {sampleRates.map((sr) => (
+                                                    <option key={sr.value} value={sr.value}>{sr.label}</option>
+                                                ))}
+                                            </select>
+                                        </div>
+
+                                        {/* Output Format */}
+                                        <div>
+                                            <label className="text-xs font-semibold text-gray-500 uppercase tracking-wider block mb-2">
+                                                输出格式
+                                            </label>
+                                            <div className="flex gap-2">
+                                                <button
+                                                    onClick={() => setOutputFormat('mp3')}
+                                                    className={`flex-1 py-2 px-4 rounded-lg font-medium transition-all ${
+                                                        outputFormat === 'mp3'
+                                                            ? 'bg-blue-600 text-white'
+                                                            : 'bg-gray-100 text-gray-600 hover:bg-gray-200'
+                                                    }`}
+                                                >
+                                                    MP3
+                                                </button>
+                                                <button
+                                                    onClick={() => setOutputFormat('pcm')}
+                                                    className={`flex-1 py-2 px-4 rounded-lg font-medium transition-all ${
+                                                        outputFormat === 'pcm'
+                                                            ? 'bg-blue-600 text-white'
+                                                            : 'bg-gray-100 text-gray-600 hover:bg-gray-200'
+                                                    }`}
+                                                >
+                                                    PCM
+                                                </button>
+                                            </div>
+                                        </div>
+                                    </div>
+
+                                    {/* Right: Text Input */}
+                                    <div className="w-full md:w-2/3 flex flex-col">
+                                        <label className="text-xs font-semibold text-gray-500 uppercase tracking-wider mb-2">
+                                            输入文本
+                                        </label>
+                                        <textarea
+                                            value={text}
+                                            onChange={(e) => setText(e.target.value)}
+                                            placeholder="在此输入要转换的文字..."
+                                            className="flex-1 min-h-[250px] p-4 bg-gray-50 border border-gray-200 rounded-xl resize-none focus:outline-none focus:ring-2 focus:ring-blue-500 focus:bg-white transition-all text-gray-700 leading-relaxed"
+                                        />
+                                        <div className="flex justify-between items-center mt-4">
+                                            <span className="text-sm text-gray-400">{text.length} 字符</span>
+                                            <button
+                                                onClick={handleTTS}
+                                                disabled={loading}
+                                                className="flex items-center gap-2 px-8 py-3 bg-blue-600 hover:bg-blue-700 text-white rounded-xl font-medium shadow-lg shadow-blue-200 transition-all disabled:opacity-50"
+                                            >
+                                                {loading ? (
+                                                    <>
+                                                        <i data-lucide="loader-2" className="w-5 h-5 animate-spin"></i>
+                                                        生成中...
+                                                    </>
+                                                ) : (
+                                                    <>
+                                                        <i data-lucide="download" className="w-5 h-5"></i>
+                                                        生成并下载
+                                                    </>
+                                                )}
+                                            </button>
+                                        </div>
+                                    </div>
+                                </div>
+                            ) : activeTab === 'convert' ? (
+                                /* Convert Panel */
+                                <div className="space-y-6">
+                                    {/* Drop Zone */}
+                                    <div
+                                        className="drop-zone rounded-xl p-10 text-center cursor-pointer"
+                                        onDrop={handleDrop}
+                                        onDragOver={handleDragOver}
+                                        onDragLeave={handleDragLeave}
+                                        onClick={() => document.getElementById('fileInput').click()}
+                                    >
+                                        <input
+                                            id="fileInput"
+                                            type="file"
+                                            accept="audio/*"
+                                            className="hidden"
+                                            onChange={(e) => setConvertFile(e.target.files[0])}
+                                        />
+                                        <div className="text-gray-400 mb-4">
+                                            <i data-lucide="upload-cloud" className="w-16 h-16 mx-auto"></i>
+                                        </div>
+                                        {convertFile ? (
+                                            <div>
+                                                <p className="text-lg font-medium text-gray-700">{convertFile.name}</p>
+                                                <p className="text-sm text-gray-400 mt-1">
+                                                    {(convertFile.size / 1024 / 1024).toFixed(2)} MB
+                                                </p>
+                                            </div>
+                                        ) : (
+                                            <div>
+                                                <p className="text-lg font-medium text-gray-600">
+                                                    拖拽 MP3 文件到这里
+                                                </p>
+                                                <p className="text-sm text-gray-400 mt-1">
+                                                    或点击选择文件
+                                                </p>
+                                            </div>
+                                        )}
+                                    </div>
+
+                                    {/* Settings */}
+                                    <div className="flex flex-col sm:flex-row gap-4 items-end">
+                                        <div className="flex-1">
+                                            <label className="text-xs font-semibold text-gray-500 uppercase tracking-wider block mb-2">
+                                                目标采样率
+                                            </label>
+                                            <select
+                                                value={convertSampleRate}
+                                                onChange={(e) => setConvertSampleRate(parseInt(e.target.value))}
+                                                className="w-full p-3 bg-white border border-gray-200 rounded-xl focus:outline-none focus:ring-2 focus:ring-blue-500"
+                                            >
+                                                {sampleRates.map((sr) => (
+                                                    <option key={sr.value} value={sr.value}>{sr.label}</option>
+                                                ))}
+                                            </select>
+                                        </div>
+                                        <button
+                                            onClick={handleConvert}
+                                            disabled={loading || !convertFile}
+                                            className="px-8 py-3 bg-blue-600 hover:bg-blue-700 text-white rounded-xl font-medium shadow-lg shadow-blue-200 transition-all disabled:opacity-50 flex items-center gap-2"
+                                        >
+                                            {loading ? (
+                                                <>
+                                                    <i data-lucide="loader-2" className="w-5 h-5 animate-spin"></i>
+                                                    转换中...
+                                                </>
+                                            ) : (
+                                                <>
+                                                    <i data-lucide="arrow-right-left" className="w-5 h-5"></i>
+                                                    转换为 PCM
+                                                </>
+                                            )}
+                                        </button>
+                                    </div>
+
+                                    {/* Info */}
+                                    <div className="bg-blue-50 rounded-lg p-4 flex gap-3 text-sm text-blue-800">
+                                        <i data-lucide="info" className="w-5 h-5 flex-shrink-0"></i>
+                                        <div>
+                                            <p><strong>PCM 输出格式：</strong></p>
+                                            <ul className="mt-1 space-y-1 text-blue-700">
+                                                <li>- 16位有符号整数 (s16le)</li>
+                                                <li>- 单声道 (Mono)</li>
+                                                <li>- 小端字节序 (Little Endian)</li>
+                                            </ul>
+                                        </div>
+                                    </div>
+
+                                    {/* PCM 播放器 */}
+                                    <div className="border-t border-gray-200 pt-6 mt-2">
+                                        <h3 className="text-sm font-semibold text-gray-700 mb-4 flex items-center gap-2">
+                                            <i data-lucide="play-circle" className="w-4 h-4"></i>
+                                            PCM 播放器
+                                        </h3>
+                                        <div className="flex flex-col sm:flex-row gap-4 items-end">
+                                            <div className="flex-1">
+                                                <label className="text-xs text-gray-500 block mb-2">选择 PCM 文件</label>
+                                                <input
+                                                    type="file"
+                                                    accept=".pcm"
+                                                    onChange={(e) => setPcmFile(e.target.files[0])}
+                                                    className="w-full text-sm text-gray-500 file:mr-4 file:py-2 file:px-4 file:rounded-lg file:border-0 file:bg-gray-100 file:text-gray-700 hover:file:bg-gray-200"
+                                                />
+                                            </div>
+                                            <div>
+                                                <label className="text-xs text-gray-500 block mb-2">采样率</label>
+                                                <select
+                                                    value={pcmSampleRate}
+                                                    onChange={(e) => setPcmSampleRate(parseInt(e.target.value))}
+                                                    className="p-2 bg-white border border-gray-200 rounded-lg text-sm"
+                                                >
+                                                    {sampleRates.map((sr) => (
+                                                        <option key={sr.value} value={sr.value}>{sr.label}</option>
+                                                    ))}
+                                                </select>
+                                            </div>
+                                            <button
+                                                onClick={isPlaying ? stopPCM : playPCM}
+                                                disabled={!pcmFile}
+                                                className={`px-6 py-2 rounded-lg font-medium transition-all flex items-center gap-2 ${
+                                                    isPlaying
+                                                        ? 'bg-red-500 hover:bg-red-600 text-white'
+                                                        : 'bg-green-500 hover:bg-green-600 text-white'
+                                                } disabled:opacity-50`}
+                                            >
+                                                <i data-lucide={isPlaying ? 'square' : 'play'} className="w-4 h-4"></i>
+                                                {isPlaying ? '停止' : '播放'}
+                                            </button>
+                                        </div>
+                                        {pcmFile && (
+                                            <p className="text-xs text-gray-400 mt-2">已选择: {pcmFile.name}</p>
+                                        )}
+                                    </div>
+                                </div>
+                            ) : activeTab === 'pack' ? (
+                                /* Voice Pack Builder */
+                                <div className="space-y-6">
+                                    {/* 上传区域 */}
+                                    <div
+                                        className="drop-zone rounded-xl p-8 text-center cursor-pointer"
+                                        onDrop={(e) => {
+                                            e.preventDefault();
+                                            e.currentTarget.classList.remove('dragover');
+                                            const files = Array.from(e.dataTransfer.files).filter(f => f.name.endsWith('.pcm'));
+                                            if (files.length > 0) handleAddPackFiles(files);
+                                        }}
+                                        onDragOver={(e) => { e.preventDefault(); e.currentTarget.classList.add('dragover'); }}
+                                        onDragLeave={(e) => e.currentTarget.classList.remove('dragover')}
+                                        onClick={() => document.getElementById('packFileInput').click()}
+                                    >
+                                        <input
+                                            id="packFileInput"
+                                            type="file"
+                                            accept=".pcm"
+                                            multiple
+                                            className="hidden"
+                                            onChange={(e) => handleAddPackFiles(Array.from(e.target.files))}
+                                        />
+                                        <div className="text-gray-400 mb-3">
+                                            <i data-lucide="folder-plus" className="w-12 h-12 mx-auto"></i>
+                                        </div>
+                                        <p className="text-base font-medium text-gray-600">拖拽 PCM 文件到这里</p>
+                                        <p className="text-sm text-gray-400 mt-1">支持多选，或点击选择文件</p>
+                                    </div>
+
+                                    {/* Clip 列表 */}
+                                    {packClips.length > 0 && (
+                                        <div className="space-y-3">
+                                            <div className="flex justify-between items-center">
+                                                <h3 className="text-sm font-semibold text-gray-700">
+                                                    已添加 {packClips.length} 个片段
+                                                </h3>
+                                                <button
+                                                    onClick={() => setPackClips([])}
+                                                    className="text-xs text-red-500 hover:text-red-700"
+                                                >
+                                                    清空全部
+                                                </button>
+                                            </div>
+                                            <div className="max-h-64 overflow-y-auto space-y-2">
+                                                {packClips.map((clip, idx) => (
+                                                    <div key={clip.id} className="flex items-center gap-3 p-3 bg-gray-50 rounded-lg">
+                                                        <span className="text-xs text-gray-400 w-6">{idx + 1}</span>
+                                                        <div className="flex-1 min-w-0">
+                                                            <p className="text-sm text-gray-600 truncate">{clip.file.name}</p>
+                                                            <p className="text-xs text-gray-400">{(clip.data.length / 1024).toFixed(1)} KB</p>
+                                                        </div>
+                                                        <input
+                                                            type="text"
+                                                            value={clip.clipId}
+                                                            onChange={(e) => updateClipId(clip.id, e.target.value)}
+                                                            placeholder="clipId"
+                                                            className="w-32 px-2 py-1 text-sm border border-gray-200 rounded focus:outline-none focus:ring-1 focus:ring-blue-500"
+                                                        />
+                                                        <button
+                                                            onClick={() => removeClip(clip.id)}
+                                                            className="p-1 text-gray-400 hover:text-red-500"
+                                                        >
+                                                            <i data-lucide="x" className="w-4 h-4"></i>
+                                                        </button>
+                                                    </div>
+                                                ))}
+                                            </div>
+                                        </div>
+                                    )}
+
+                                    {/* 打包按钮 */}
+                                    <div className="flex justify-end">
+                                        <button
+                                            onClick={buildVoicePack}
+                                            disabled={packClips.length === 0}
+                                            className="flex items-center gap-2 px-8 py-3 bg-blue-600 hover:bg-blue-700 text-white rounded-xl font-medium shadow-lg shadow-blue-200 transition-all disabled:opacity-50"
+                                        >
+                                            <i data-lucide="package" className="w-5 h-5"></i>
+                                            生成语音包
+                                        </button>
+                                    </div>
+
+                                    {/* 格式说明 */}
+                                    <div className="bg-blue-50 rounded-lg p-4 flex gap-3 text-sm text-blue-800">
+                                        <i data-lucide="info" className="w-5 h-5 flex-shrink-0"></i>
+                                        <div>
+                                            <p><strong>语音包格式：</strong></p>
+                                            <ul className="mt-1 space-y-1 text-blue-700 text-xs">
+                                                <li>- Header: magic(VPCK) + version + entry_count + crc32</li>
+                                                <li>- Entries: clip_id(CRC32) + offset + length + crc32</li>
+                                                <li>- PCM 数据：16位有符号整数，单声道，小端序</li>
+                                            </ul>
+                                        </div>
+                                    </div>
+                                </div>
+                            ) : null}
+                        </div>
+                    </div>
+                </div>
+            );
+        };
+
+        const root = ReactDOM.createRoot(document.getElementById('root'));
+        root.render(<App />);
+    </script>
+</body>
+</html>
