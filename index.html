@@ -110,6 +110,17 @@
         };
 
         // 主应用组件
+        const Icon = ({ name, className = '' }) => {
+            const icon = lucide.icons?.[name];
+            if (!icon) return null;
+            return (
+                <span
+                    aria-hidden="true"
+                    dangerouslySetInnerHTML={{ __html: icon.toSvg({ class: className }) }}
+                />
+            );
+        };
+
         const App = () => {
             const [activeTab, setActiveTab] = useState('tts'); // tts | convert
             const [voices, setVoices] = useState([]);
@@ -150,11 +161,6 @@
                         setMessage({ type: 'error', text: '加载配置失败，请确保后端服务已启动' });
                     });
             }, []);
-
-            useEffect(() => {
-                lucide.createIcons();
-            }, [activeTab, loading, isPlaying, packClips]);
-
             // TTS 生成
             const handleTTS = async () => {
                 if (!text.trim()) {
@@ -420,7 +426,7 @@
                         <div className="bg-white/70 p-6 border-b border-gray-100">
                             <div className="flex items-center gap-3">
                                 <div className="bg-blue-600 p-3 rounded-xl text-white">
-                                    <i data-lucide="mic-vocal" className="w-7 h-7"></i>
+                                    <Icon name="mic-vocal" className="w-7 h-7" />
                                 </div>
                                 <div>
                                     <h1 className="text-2xl font-bold text-gray-800">语音工具</h1>
@@ -440,7 +446,7 @@
                                             : 'text-gray-600 hover:bg-white/60'
                                     }`}
                                 >
-                                    <i data-lucide="message-square-text" className="w-4 h-4 inline mr-1"></i>
+                                    <Icon name="message-square-text" className="w-4 h-4 inline mr-1" />
                                     文字转语音
                                 </button>
                                 <button
@@ -451,7 +457,7 @@
                                             : 'text-gray-600 hover:bg-white/60'
                                     }`}
                                 >
-                                    <i data-lucide="file-audio" className="w-4 h-4 inline mr-1"></i>
+                                    <Icon name="file-audio" className="w-4 h-4 inline mr-1" />
                                     MP3 转 PCM
                                 </button>
                                 <button
@@ -462,7 +468,7 @@
                                             : 'text-gray-600 hover:bg-white/60'
                                     }`}
                                 >
-                                    <i data-lucide="package" className="w-4 h-4 inline mr-1"></i>
+                                    <Icon name="package" className="w-4 h-4 inline mr-1" />
                                     语音包打包
                                 </button>
                             </div>
@@ -477,8 +483,7 @@
                                         ? 'bg-red-50 text-red-700 border border-red-200'
                                         : 'bg-green-50 text-green-700 border border-green-200'
                                 }`}>
-                                    <i data-lucide={message.type === 'error' ? 'alert-circle' : 'check-circle'}
-                                       className="w-5 h-5"></i>
+                                    <Icon name={message.type === 'error' ? 'alert-circle' : 'check-circle'} className="w-5 h-5" />
                                     {message.text}
                                 </div>
                             )}
@@ -594,12 +599,12 @@
                                             >
                                                 {loading ? (
                                                     <>
-                                                        <i data-lucide="loader-2" className="w-5 h-5 animate-spin"></i>
+                                                        <Icon name="loader-2" className="w-5 h-5 animate-spin" />
                                                         生成中...
                                                     </>
                                                 ) : (
                                                     <>
-                                                        <i data-lucide="download" className="w-5 h-5"></i>
+                                                        <Icon name="download" className="w-5 h-5" />
                                                         生成并下载
                                                     </>
                                                 )}
@@ -626,7 +631,7 @@
                                             onChange={(e) => setConvertFile(e.target.files[0])}
                                         />
                                         <div className="text-gray-400 mb-4">
-                                            <i data-lucide="upload-cloud" className="w-16 h-16 mx-auto"></i>
+                                            <Icon name="upload-cloud" className="w-16 h-16 mx-auto" />
                                         </div>
                                         {convertFile ? (
                                             <div>
@@ -670,12 +675,12 @@
                                         >
                                             {loading ? (
                                                 <>
-                                                    <i data-lucide="loader-2" className="w-5 h-5 animate-spin"></i>
+                                                    <Icon name="loader-2" className="w-5 h-5 animate-spin" />
                                                     转换中...
                                                 </>
                                             ) : (
                                                 <>
-                                                    <i data-lucide="arrow-right-left" className="w-5 h-5"></i>
+                                                    <Icon name="arrow-right-left" className="w-5 h-5" />
                                                     转换为 PCM
                                                 </>
                                             )}
@@ -684,7 +689,7 @@
 
                                     {/* Info */}
                                     <div className="bg-blue-50 rounded-lg p-4 flex gap-3 text-sm text-blue-800">
-                                        <i data-lucide="info" className="w-5 h-5 flex-shrink-0"></i>
+                                        <Icon name="info" className="w-5 h-5 flex-shrink-0" />
                                         <div>
                                             <p><strong>PCM 输出格式：</strong></p>
                                             <ul className="mt-1 space-y-1 text-blue-700">
@@ -698,7 +703,7 @@
                                     {/* PCM 播放器 */}
                                     <div className="border-t border-gray-200 pt-6 mt-2">
                                         <h3 className="text-sm font-semibold text-gray-700 mb-4 flex items-center gap-2">
-                                            <i data-lucide="play-circle" className="w-4 h-4"></i>
+                                            <Icon name="play-circle" className="w-4 h-4" />
                                             PCM 播放器
                                         </h3>
                                         <div className="flex flex-col sm:flex-row gap-4 items-end">
@@ -732,7 +737,7 @@
                                                         : 'bg-green-500 hover:bg-green-600 text-white'
                                                 } disabled:opacity-50`}
                                             >
-                                                <i data-lucide={isPlaying ? 'square' : 'play'} className="w-4 h-4"></i>
+                                                <Icon name={isPlaying ? 'square' : 'play'} className="w-4 h-4" />
                                                 {isPlaying ? '停止' : '播放'}
                                             </button>
                                         </div>
@@ -766,7 +771,7 @@
                                             onChange={(e) => handleAddPackFiles(Array.from(e.target.files))}
                                         />
                                         <div className="text-gray-400 mb-3">
-                                            <i data-lucide="folder-plus" className="w-12 h-12 mx-auto"></i>
+                                            <Icon name="folder-plus" className="w-12 h-12 mx-auto" />
                                         </div>
                                         <p className="text-base font-medium text-gray-600">拖拽 PCM 文件到这里</p>
                                         <p className="text-sm text-gray-400 mt-1">支持多选，或点击选择文件</p>
@@ -805,7 +810,7 @@
                                                             onClick={() => removeClip(clip.id)}
                                                             className="p-1 text-gray-400 hover:text-red-500"
                                                         >
-                                                            <i data-lucide="x" className="w-4 h-4"></i>
+                                                            <Icon name="x" className="w-4 h-4" />
                                                         </button>
                                                     </div>
                                                 ))}
@@ -820,14 +825,14 @@
                                             disabled={packClips.length === 0}
                                             className="flex items-center gap-2 px-8 py-3 bg-blue-600 hover:bg-blue-700 text-white rounded-xl font-medium shadow-lg shadow-blue-200 transition-all disabled:opacity-50"
                                         >
-                                            <i data-lucide="package" className="w-5 h-5"></i>
+                                            <Icon name="package" className="w-5 h-5" />
                                             生成语音包
                                         </button>
                                     </div>
 
                                     {/* 格式说明 */}
                                     <div className="bg-blue-50 rounded-lg p-4 flex gap-3 text-sm text-blue-800">
-                                        <i data-lucide="info" className="w-5 h-5 flex-shrink-0"></i>
+                                        <Icon name="info" className="w-5 h-5 flex-shrink-0" />
                                         <div>
                                             <p><strong>语音包格式：</strong></p>
                                             <ul className="mt-1 space-y-1 text-blue-700 text-xs">
