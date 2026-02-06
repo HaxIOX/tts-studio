@@ -148,23 +148,81 @@
 
             // 语音包打包状态
             const [packClips, setPackClips] = useState([]); // [{file, clipId, data}]
+            const packDataRef = useRef(new Map()); // id -> Uint8Array
+            const REQUEST_TIMEOUT_MS = 30000;
 
-            // 加载配置
-            useEffect(() => {
-                fetch(`${API_BASE}/api/voices`)
-                    .then(res => res.json())
-                    .then(data => {
-                        setVoices(data.voices);
-                        setSampleRates(data.sampleRates);
-                    })
-                    .catch(err => {
-                        setMessage({ type: 'error', text: '加载配置失败，请确保后端服务已启动' });
+            const fetchWithTimeout = async (url, options = {}, timeoutMs = REQUEST_TIMEOUT_MS) => {
+                const controller = new AbortController();
+                const timer = setTimeout(() => controller.abort(), timeoutMs);
+
+                try {
+                    const response = await fetch(url, {
+                        ...options,
+                        signal: controller.signal,
                     });
+                    return response;
+                } catch (err) {
+                    if (err.name === 'AbortError') {
+                        throw new Error('Request timeout, please retry.');
+                    }
+                    throw err;
+                } finally {
+                    clearTimeout(timer);
+                }
+            };
+
+            const getErrorMessage = async (response, fallbackMessage) => {
+                try {
+                    const payload = await response.json();
+                    return payload.error || fallbackMessage;
+                } catch (err) {
+                    return fallbackMessage;
+                }
+            };
+
+            const createClipEntryId = () => {
+                if (typeof crypto !== 'undefined' && crypto.randomUUID) {
+                    return crypto.randomUUID();
+                }
+                return `${Date.now()}-${Math.random().toString(16).slice(2)}`;
+            };
+
+            // load config
+            useEffect(() => {
+                let mounted = true;
+
+                const loadConfig = async () => {
+                    try {
+                        const response = await fetchWithTimeout(`${API_BASE}/api/voices`);
+                        if (!response.ok) {
+                            throw new Error(await getErrorMessage(response, 'Failed to load config'));
+                        }
+                        const data = await response.json();
+                        if (!mounted) return;
+                        setVoices(data.voices || []);
+                        setSampleRates(data.sampleRates || []);
+                    } catch (err) {
+                        if (!mounted) return;
+                        setMessage({ type: 'error', text: err.message || 'Failed to load config' });
+                    }
+                };
+
+                loadConfig();
+                return () => {
+                    mounted = false;
+                };
+            }, []);
+
+            useEffect(() => {
+                return () => {
+                    packDataRef.current.clear();
+                };
             }, []);
             // TTS 生成
+
             const handleTTS = async () => {
                 if (!text.trim()) {
-                    setMessage({ type: 'error', text: '请输入文本内容' });
+                    setMessage({ type: 'error', text: 'Please enter text' });
                     return;
                 }
 
@@ -172,7 +230,7 @@
                 setMessage({ type: '', text: '' });
 
                 try {
-                    const response = await fetch(`${API_BASE}/api/tts`, {
+                    const response = await fetchWithTimeout(`${API_BASE}/api/tts`, {
                         method: 'POST',
                         headers: { 'Content-Type': 'application/json' },
                         body: JSON.stringify({
@@ -180,13 +238,12 @@
                             voice: selectedVoice,
                             rate: rate >= 0 ? `+${rate}%` : `${rate}%`,
                             sample_rate: sampleRate,
-                            format: outputFormat
-                        })
+                            format: outputFormat,
+                        }),
                     });
 
                     if (!response.ok) {
-                        const err = await response.json();
-                        throw new Error(err.error || '生成失败');
+                        throw new Error(await getErrorMessage(response, 'TTS generation failed'));
                     }
 
                     const blob = await response.blob();
@@ -197,7 +254,7 @@
                     a.click();
                     URL.revokeObjectURL(url);
 
-                    setMessage({ type: 'success', text: '音频生成成功！' });
+                    setMessage({ type: 'success', text: 'Audio generated successfully' });
                 } catch (err) {
                     setMessage({ type: 'error', text: err.message });
                 } finally {
@@ -206,9 +263,10 @@
             };
 
             // 文件转换
+
             const handleConvert = async () => {
                 if (!convertFile) {
-                    setMessage({ type: 'error', text: '请选择要转换的文件' });
+                    setMessage({ type: 'error', text: 'Please choose a file to convert' });
                     return;
                 }
 
@@ -220,14 +278,13 @@
                     formData.append('file', convertFile);
                     formData.append('sample_rate', convertSampleRate);
 
-                    const response = await fetch(`${API_BASE}/api/convert`, {
+                    const response = await fetchWithTimeout(`${API_BASE}/api/convert`, {
                         method: 'POST',
-                        body: formData
+                        body: formData,
                     });
 
                     if (!response.ok) {
-                        const err = await response.json();
-                        throw new Error(err.error || '转换失败');
+                        throw new Error(await getErrorMessage(response, 'Convert failed'));
                     }
 
                     const blob = await response.blob();
@@ -238,7 +295,7 @@
                     a.click();
                     URL.revokeObjectURL(url);
 
-                    setMessage({ type: 'success', text: 'PCM 转换成功！' });
+                    setMessage({ type: 'success', text: 'PCM converted successfully' });
                 } catch (err) {
                     setMessage({ type: 'error', text: err.message });
                 } finally {
@@ -304,18 +361,24 @@
             };
 
             // 语音包打包 - 添加文件
+
             const handleAddPackFiles = async (files) => {
                 const newClips = [];
+
                 for (const file of files) {
                     const data = new Uint8Array(await file.arrayBuffer());
                     const baseName = file.name.replace(/\.[^.]+$/, '');
+                    const id = createClipEntryId();
+
+                    packDataRef.current.set(id, data);
                     newClips.push({
-                        id: Date.now() + Math.random(),
-                        file,
+                        id,
+                        fileName: file.name,
                         clipId: baseName,
-                        data,
+                        size: data.length,
                     });
                 }
+
                 setPackClips(prev => [...prev, ...newClips]);
             };
 
@@ -325,89 +388,89 @@
             };
 
             // 删除 clip
+
             const removeClip = (id) => {
+                packDataRef.current.delete(id);
                 setPackClips(prev => prev.filter(c => c.id !== id));
             };
 
+            const clearPackClips = () => {
+                packDataRef.current.clear();
+                setPackClips([]);
+            };
+
             // 生成语音包
+
             const buildVoicePack = () => {
                 if (packClips.length === 0) {
-                    setMessage({ type: 'error', text: '请先添加 PCM 文件' });
+                    setMessage({ type: 'error', text: 'Please add PCM files first' });
                     return;
                 }
 
-                // 检查 clipId 唯一性
-                const clipIds = packClips.map(c => c.clipId);
+                const clipIds = packClips.map(c => c.clipId.trim());
+                if (clipIds.some(id => !id)) {
+                    setMessage({ type: 'error', text: 'clipId cannot be empty' });
+                    return;
+                }
+
                 if (new Set(clipIds).size !== clipIds.length) {
-                    setMessage({ type: 'error', text: 'clipId 不能重复' });
+                    setMessage({ type: 'error', text: 'clipId must be unique' });
                     return;
                 }
 
-                const HEADER_SIZE = 52;  // 与设备端 voice_pack_header_t 一致
+                const HEADER_SIZE = 52;
                 const ENTRY_SIZE = 16;
                 const entryCount = packClips.length;
                 const entriesSize = entryCount * ENTRY_SIZE;
 
-                // 计算总大小
                 let totalPcmSize = 0;
                 for (const clip of packClips) {
-                    totalPcmSize += clip.data.length;
+                    const data = packDataRef.current.get(clip.id);
+                    if (!data) {
+                        setMessage({ type: 'error', text: `Missing binary data for ${clip.fileName}` });
+                        return;
+                    }
+                    totalPcmSize += data.length;
                 }
                 const totalSize = HEADER_SIZE + entriesSize + totalPcmSize;
 
-                // 创建 buffer
                 const buffer = new ArrayBuffer(totalSize);
                 const view = new DataView(buffer);
                 const bytes = new Uint8Array(buffer);
 
-                // 写入 pack_header
                 let pos = 0;
-                // magic: 'VPCK'
                 view.setUint8(pos++, 0x56); // V
                 view.setUint8(pos++, 0x50); // P
                 view.setUint8(pos++, 0x43); // C
                 view.setUint8(pos++, 0x4B); // K
-                // version: 1
                 view.setUint16(pos, 1, true); pos += 2;
-                // header_size: HEADER_SIZE
                 view.setUint16(pos, HEADER_SIZE, true); pos += 2;
-                // entry_count
                 view.setUint32(pos, entryCount, true); pos += 4;
-                // entries_size
                 view.setUint32(pos, entriesSize, true); pos += 4;
-                // data_crc32 占位，稍后填充
                 const crcPos = pos;
                 view.setUint32(pos, 0, true); pos += 4;
-                // reserved[8] = 32 bytes
                 pos += 32;
 
-                // 写入 entries 和 pcm 数据
                 let pcmOffset = HEADER_SIZE + entriesSize;
-                const entriesStart = pos;
 
                 for (const clip of packClips) {
-                    const clipIdHash = crc32(clip.clipId);
-                    const clipCrc = crc32(clip.data);
+                    const data = packDataRef.current.get(clip.id);
+                    const clipIdHash = crc32(clip.clipId.trim());
+                    const clipCrc = crc32(data);
 
-                    console.log(`Clip "${clip.clipId}" -> clip_id=0x${clipIdHash.toString(16).padStart(8, '0')}, offset=${pcmOffset}, len=${clip.data.length}`);
-
-                    // entry: clip_id, offset, length, crc32
                     view.setUint32(pos, clipIdHash, true); pos += 4;
                     view.setUint32(pos, pcmOffset, true); pos += 4;
-                    view.setUint32(pos, clip.data.length, true); pos += 4;
+                    view.setUint32(pos, data.length, true); pos += 4;
                     view.setUint32(pos, clipCrc, true); pos += 4;
 
-                    // 写入 pcm 数据
-                    bytes.set(clip.data, pcmOffset);
-                    pcmOffset += clip.data.length;
+                    bytes.set(data, pcmOffset);
+                    pcmOffset += data.length;
                 }
 
-                // 计算并填充 data_crc32 (entries + pcm_blobs)
                 const dataForCrc = new Uint8Array(buffer, HEADER_SIZE);
                 const dataCrc = crc32(dataForCrc);
                 view.setUint32(crcPos, dataCrc, true);
 
-                // 下载
                 const blob = new Blob([buffer], { type: 'application/octet-stream' });
                 const url = URL.createObjectURL(blob);
                 const a = document.createElement('a');
@@ -416,7 +479,7 @@
                 a.click();
                 URL.revokeObjectURL(url);
 
-                setMessage({ type: 'success', text: `语音包生成成功！共 ${entryCount} 个片段，${totalSize} 字节` });
+                setMessage({ type: 'success', text: `Voice pack generated: ${entryCount} clips, ${totalSize} bytes` });
             };
 
             return (
@@ -768,7 +831,7 @@
                                             accept=".pcm"
                                             multiple
                                             className="hidden"
-                                            onChange={(e) => handleAddPackFiles(Array.from(e.target.files))}
+                                            onChange={(e) => handleAddPackFiles(Array.from(e.target.files || []))}
                                         />
                                         <div className="text-gray-400 mb-3">
                                             <Icon name="folder-plus" className="w-12 h-12 mx-auto" />
@@ -785,7 +848,7 @@
                                                     已添加 {packClips.length} 个片段
                                                 </h3>
                                                 <button
-                                                    onClick={() => setPackClips([])}
+                                                    onClick={clearPackClips}
                                                     className="text-xs text-red-500 hover:text-red-700"
                                                 >
                                                     清空全部
@@ -796,8 +859,8 @@
                                                     <div key={clip.id} className="flex items-center gap-3 p-3 bg-gray-50 rounded-lg">
                                                         <span className="text-xs text-gray-400 w-6">{idx + 1}</span>
                                                         <div className="flex-1 min-w-0">
-                                                            <p className="text-sm text-gray-600 truncate">{clip.file.name}</p>
-                                                            <p className="text-xs text-gray-400">{(clip.data.length / 1024).toFixed(1)} KB</p>
+                                                            <p className="text-sm text-gray-600 truncate">{clip.fileName}</p>
+                                                            <p className="text-xs text-gray-400">{(clip.size / 1024).toFixed(1)} KB</p>
                                                         </div>
                                                         <input
                                                             type="text"
