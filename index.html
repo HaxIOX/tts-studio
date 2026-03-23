@@ -89,7 +89,20 @@
     <script type="text/babel">
         const { useState, useEffect, useRef } = React;
 
-        const API_BASE = '';
+        const API_BASE = (() => {
+            const customBase = window.__API_BASE__;
+            if (typeof customBase === 'string' && customBase.trim()) {
+                return customBase.trim().replace(/\/$/, '');
+            }
+
+            const { protocol, hostname, port } = window.location;
+            const isLocalHost = hostname === 'localhost' || hostname === '127.0.0.1';
+            if (protocol === 'file:' || (isLocalHost && port && port !== '5000')) {
+                return `http://${hostname || 'localhost'}:5000`;
+            }
+
+            return '';
+        })();
 
         // CRC32 计算函数
         const crc32 = (data) => {
@@ -126,6 +139,7 @@
             const [voices, setVoices] = useState([]);
             const [sampleRates, setSampleRates] = useState([]);
             const [loading, setLoading] = useState(false);
+            const [ttsLoadingAction, setTtsLoadingAction] = useState('');
             const [message, setMessage] = useState({ type: '', text: '' });
 
             // TTS 状态
@@ -134,6 +148,8 @@
             const [rate, setRate] = useState(0); // -50 到 +50
             const [sampleRate, setSampleRate] = useState(24000);
             const [outputFormat, setOutputFormat] = useState('mp3');
+            const [previewAudioUrl, setPreviewAudioUrl] = useState('');
+            const previewAudioUrlRef = useRef('');
 
             // 转换状态
             const [convertFile, setConvertFile] = useState(null);
@@ -172,11 +188,20 @@
             };
 
             const getErrorMessage = async (response, fallbackMessage) => {
+                const cloned = response.clone();
                 try {
-                    const payload = await response.json();
+                    const payload = await cloned.json();
                     return payload.error || fallbackMessage;
                 } catch (err) {
-                    return fallbackMessage;
+                    try {
+                        const text = (await response.text()).trim();
+                        if (text) {
+                            return `HTTP ${response.status}: ${text.slice(0, 160)}`;
+                        }
+                    } catch (_) {
+                        // ignore
+                    }
+                    return `HTTP ${response.status}: ${fallbackMessage}`;
                 }
             };
 
@@ -216,9 +241,41 @@
             useEffect(() => {
                 return () => {
                     packDataRef.current.clear();
+                    if (previewAudioUrlRef.current) {
+                        URL.revokeObjectURL(previewAudioUrlRef.current);
+                        previewAudioUrlRef.current = '';
+                    }
                 };
             }, []);
             // TTS 生成
+
+            const replacePreviewAudioUrl = (nextUrl) => {
+                if (previewAudioUrlRef.current) {
+                    URL.revokeObjectURL(previewAudioUrlRef.current);
+                }
+                previewAudioUrlRef.current = nextUrl;
+                setPreviewAudioUrl(nextUrl);
+            };
+
+            const requestTTSBlob = async (format) => {
+                const response = await fetchWithTimeout(`${API_BASE}/api/tts`, {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({
+                        text: text.trim(),
+                        voice: selectedVoice,
+                        rate: rate >= 0 ? `+${rate}%` : `${rate}%`,
+                        sample_rate: sampleRate,
+                        format,
+                    }),
+                });
+
+                if (!response.ok) {
+                    throw new Error(await getErrorMessage(response, 'TTS generation failed'));
+                }
+
+                return response.blob();
+            };
 
             const handleTTS = async () => {
                 if (!text.trim()) {
@@ -227,26 +284,11 @@
                 }
 
                 setLoading(true);
+                setTtsLoadingAction('download');
                 setMessage({ type: '', text: '' });
 
                 try {
-                    const response = await fetchWithTimeout(`${API_BASE}/api/tts`, {
-                        method: 'POST',
-                        headers: { 'Content-Type': 'application/json' },
-                        body: JSON.stringify({
-                            text: text.trim(),
-                            voice: selectedVoice,
-                            rate: rate >= 0 ? `+${rate}%` : `${rate}%`,
-                            sample_rate: sampleRate,
-                            format: outputFormat,
-                        }),
-                    });
-
-                    if (!response.ok) {
-                        throw new Error(await getErrorMessage(response, 'TTS generation failed'));
-                    }
-
-                    const blob = await response.blob();
+                    const blob = await requestTTSBlob(outputFormat);
                     const url = URL.createObjectURL(blob);
                     const a = document.createElement('a');
                     a.href = url;
@@ -258,6 +300,115 @@
                 } catch (err) {
                     setMessage({ type: 'error', text: err.message });
                 } finally {
+                    setTtsLoadingAction('');
+                    setLoading(false);
+                }
+            };
+
+            const handlePreviewTTS = async () => {
+                if (!text.trim()) {
+                    setMessage({ type: 'error', text: 'Please enter text' });
+                    return;
+                }
+
+                setLoading(true);
+                setTtsLoadingAction('preview');
+                setMessage({ type: '', text: '' });
+
+                try {
+                    const blob = await requestTTSBlob('mp3');
+                    const url = URL.createObjectURL(blob);
+                    replacePreviewAudioUrl(url);
+                    const tip = outputFormat === 'pcm'
+                        ? '试听已生成（MP3），下载仍按 PCM 输出。'
+                        : '试听已生成';
+                    setMessage({ type: 'success', text: tip });
+                } catch (err) {
+                    setMessage({ type: 'error', text: err.message });
+                } finally {
+                    setTtsLoadingAction('');
+                    setLoading(false);
+                }
+            };
+
+            const handleBatchPCM = async () => {
+                const parseNamedLine = (rawLine) => {
+                    const line = rawLine.trim();
+                    const parts = line.split(/[|｜\t]/);
+                    if (parts.length >= 2) {
+                        const name = parts.shift().trim();
+                        const textPart = parts.join('|').trim();
+                        if (name && textPart) {
+                            return { name, text: textPart };
+                        }
+                    }
+                    return { name: '', text: line };
+                };
+
+                const parseBatchItems = (rawText) => {
+                    const newlineLines = rawText
+                        .split(/\r?\n/)
+                        .map((line) => line.trim())
+                        .filter(Boolean);
+
+                    if (newlineLines.length > 1) {
+                        return newlineLines.map(parseNamedLine);
+                    }
+
+                    return ((rawText.match(/[^。！？!?；;]+[。！？!?；;]?/g) || []))
+                        .map((line) => line.trim())
+                        .filter(Boolean)
+                        .map(parseNamedLine);
+                };
+
+                const items = parseBatchItems(text).filter((item) => item.text);
+                const lines = items.map((item) => item.text);
+
+                if (lines.length === 0) {
+                    setMessage({ type: 'error', text: 'Please enter text' });
+                    return;
+                }
+
+                if (lines.length === 1) {
+                    setMessage({ type: 'error', text: '批量模式至少需要 2 条文本（可用回车或句号分隔）' });
+                    return;
+                }
+
+                setLoading(true);
+                setTtsLoadingAction('batch');
+                setMessage({ type: '', text: '' });
+
+                try {
+                    const timeoutMs = Math.min(600000, Math.max(120000, lines.length * 30000));
+                    const response = await fetchWithTimeout(`${API_BASE}/api/tts/batch-pcm`, {
+                        method: 'POST',
+                        headers: { 'Content-Type': 'application/json' },
+                        body: JSON.stringify({
+                            items,
+                            texts: lines,
+                            voice: selectedVoice,
+                            rate: rate >= 0 ? `+${rate}%` : `${rate}%`,
+                            sample_rate: sampleRate,
+                        }),
+                    }, timeoutMs);
+
+                    if (!response.ok) {
+                        throw new Error(await getErrorMessage(response, '批量转 PCM 失败'));
+                    }
+
+                    const blob = await response.blob();
+                    const url = URL.createObjectURL(blob);
+                    const a = document.createElement('a');
+                    a.href = url;
+                    a.download = `tts_batch_${Date.now()}.zip`;
+                    a.click();
+                    URL.revokeObjectURL(url);
+
+                    setMessage({ type: 'success', text: `批量转换完成：共 ${lines.length} 条` });
+                } catch (err) {
+                    setMessage({ type: 'error', text: err.message });
+                } finally {
+                    setTtsLoadingAction('');
                     setLoading(false);
                 }
             };
@@ -647,32 +798,75 @@
                                         <label className="text-xs font-semibold text-gray-500 uppercase tracking-wider mb-2">
                                             输入文本
                                         </label>
+                                        <p className="text-xs text-gray-400 mb-2">批量转 PCM 可用回车分行；支持“文件名|文本”批量命名，也支持句号/分号分隔。</p>
                                         <textarea
                                             value={text}
                                             onChange={(e) => setText(e.target.value)}
                                             placeholder="在此输入要转换的文字..."
                                             className="flex-1 min-h-[250px] p-4 bg-gray-50 border border-gray-200 rounded-xl resize-none focus:outline-none focus:ring-2 focus:ring-blue-500 focus:bg-white transition-all text-gray-700 leading-relaxed"
                                         />
-                                        <div className="flex justify-between items-center mt-4">
+                                        <div className="flex flex-wrap justify-between items-center gap-3 mt-4">
                                             <span className="text-sm text-gray-400">{text.length} 字符</span>
-                                            <button
-                                                onClick={handleTTS}
-                                                disabled={loading}
-                                                className="flex items-center gap-2 px-8 py-3 bg-blue-600 hover:bg-blue-700 text-white rounded-xl font-medium shadow-lg shadow-blue-200 transition-all disabled:opacity-50"
-                                            >
-                                                {loading ? (
-                                                    <>
-                                                        <Icon name="loader-2" className="w-5 h-5 animate-spin" />
-                                                        生成中...
-                                                    </>
-                                                ) : (
-                                                    <>
-                                                        <Icon name="download" className="w-5 h-5" />
-                                                        生成并下载
-                                                    </>
-                                                )}
-                                            </button>
+                                            <div className="flex gap-2 ml-auto">
+                                                <button
+                                                    onClick={handleBatchPCM}
+                                                    disabled={loading}
+                                                    className="flex items-center gap-2 px-5 py-3 bg-indigo-600 hover:bg-indigo-700 text-white rounded-xl font-medium transition-all disabled:opacity-50"
+                                                >
+                                                    {loading && ttsLoadingAction === 'batch' ? (
+                                                        <>
+                                                            <Icon name="loader-2" className="w-5 h-5 animate-spin" />
+                                                            批量转换中...
+                                                        </>
+                                                    ) : (
+                                                        <>
+                                                            <Icon name="files" className="w-5 h-5" />
+                                                            批量转PCM
+                                                        </>
+                                                    )}
+                                                </button>
+                                                <button
+                                                    onClick={handlePreviewTTS}
+                                                    disabled={loading}
+                                                    className="flex items-center gap-2 px-5 py-3 bg-gray-600 hover:bg-gray-700 text-white rounded-xl font-medium transition-all disabled:opacity-50"
+                                                >
+                                                    {loading && ttsLoadingAction === 'preview' ? (
+                                                        <>
+                                                            <Icon name="loader-2" className="w-5 h-5 animate-spin" />
+                                                            试听中...
+                                                        </>
+                                                    ) : (
+                                                        <>
+                                                            <Icon name="play" className="w-5 h-5" />
+                                                            试听
+                                                        </>
+                                                    )}
+                                                </button>
+                                                <button
+                                                    onClick={handleTTS}
+                                                    disabled={loading}
+                                                    className="flex items-center gap-2 px-8 py-3 bg-blue-600 hover:bg-blue-700 text-white rounded-xl font-medium shadow-lg shadow-blue-200 transition-all disabled:opacity-50"
+                                                >
+                                                    {loading && ttsLoadingAction === 'download' ? (
+                                                        <>
+                                                            <Icon name="loader-2" className="w-5 h-5 animate-spin" />
+                                                            生成中...
+                                                        </>
+                                                    ) : (
+                                                        <>
+                                                            <Icon name="download" className="w-5 h-5" />
+                                                            生成并下载
+                                                        </>
+                                                    )}
+                                                </button>
+                                            </div>
                                         </div>
+                                        {previewAudioUrl && (
+                                            <div className="mt-4 p-3 bg-gray-50 border border-gray-200 rounded-xl">
+                                                <p className="text-xs text-gray-500 mb-2">试听播放器（MP3）</p>
+                                                <audio controls src={previewAudioUrl} className="w-full" />
+                                            </div>
+                                        )}
                                     </div>
                                 </div>
                             ) : activeTab === 'convert' ? (

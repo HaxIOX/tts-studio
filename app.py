@@ -7,8 +7,11 @@ Voice utility backend service.
 
 import asyncio
 import os
+import re
 import subprocess
 import tempfile
+import time
+import zipfile
 from io import BytesIO
 
 import edge_tts
@@ -58,6 +61,8 @@ ALLOWED_SAMPLE_RATES = {item["value"] for item in SAMPLE_RATES}
 DEFAULT_SAMPLE_RATE = 24000
 MAX_FFMPEG_SECONDS = int(os.getenv("FFMPEG_TIMEOUT_SECONDS", "30"))
 FFMPEG_BIN = os.getenv("FFMPEG_BIN", "ffmpeg")
+MAX_BATCH_TTS_LINES = int(os.getenv("MAX_BATCH_TTS_LINES", "200"))
+MAX_BATCH_TEXT_CHARS = int(os.getenv("MAX_BATCH_TEXT_CHARS", "500"))
 
 
 def is_allowed_upload(file_storage) -> bool:
@@ -83,6 +88,98 @@ def parse_sample_rate(raw_value: object, default: int) -> int:
         raise ValueError(f"unsupported sample_rate: {value}")
 
     return value
+
+
+def split_batch_text_block(raw_text: str) -> list[str]:
+    by_lines = [line.strip() for line in raw_text.splitlines() if line.strip()]
+    if len(by_lines) > 1:
+        return by_lines
+
+    # 兼容用户把多句写在同一行，用中文/英文句号与分号切分
+    by_punctuation = [
+        line.strip()
+        for line in re.findall(r"[^。！？!?；;]+[。！？!?；;]?", raw_text.strip())
+        if line.strip()
+    ]
+    return by_punctuation
+
+
+def parse_batch_texts(raw_texts: object) -> list[str]:
+    lines: list[str] = []
+
+    if isinstance(raw_texts, list):
+        for item in raw_texts:
+            lines.extend(split_batch_text_block(str(item)))
+    elif isinstance(raw_texts, str):
+        lines = split_batch_text_block(raw_texts)
+    else:
+        raise ValueError("texts must be an array or string")
+
+    normalized_lines: list[str] = []
+    for line in lines:
+        item = line.strip()
+        if not item:
+            continue
+
+        if len(item) > MAX_BATCH_TEXT_CHARS:
+            raise ValueError(f"each line must be <= {MAX_BATCH_TEXT_CHARS} chars")
+
+        normalized_lines.append(item)
+
+    if not normalized_lines:
+        raise ValueError("texts cannot be empty")
+
+    if len(normalized_lines) > MAX_BATCH_TTS_LINES:
+        raise ValueError(f"too many lines, max {MAX_BATCH_TTS_LINES}")
+
+    return normalized_lines
+
+
+def parse_batch_items(raw_items: object) -> list[dict[str, str]]:
+    if not isinstance(raw_items, list):
+        raise ValueError("items must be an array")
+
+    parsed: list[dict[str, str]] = []
+    for item in raw_items:
+        if isinstance(item, dict):
+            text = str(item.get("text", "")).strip()
+            name = str(item.get("name", "")).strip()
+        else:
+            text = str(item).strip()
+            name = ""
+
+        if not text:
+            continue
+
+        if len(text) > MAX_BATCH_TEXT_CHARS:
+            raise ValueError(f"each line must be <= {MAX_BATCH_TEXT_CHARS} chars")
+
+        parsed.append({"name": name, "text": text})
+
+    if not parsed:
+        raise ValueError("items cannot be empty")
+
+    if len(parsed) > MAX_BATCH_TTS_LINES:
+        raise ValueError(f"too many lines, max {MAX_BATCH_TTS_LINES}")
+
+    return parsed
+
+
+def build_pcm_filename(name: str, index: int, used_names: set[str]) -> str:
+    base = re.sub(r'[\\/:*?"<>|\x00-\x1f]', "", name or "").strip()
+    base = re.sub(r"\s+", "_", base).strip("._- ")
+    base = base[:64].strip("._- ")
+    if not base:
+        base = f"{index:03d}"
+
+    candidate = base
+    suffix = 2
+    while candidate.lower() in used_names:
+        candidate = f"{base}_{suffix}"
+        suffix += 1
+
+    used_names.add(candidate.lower())
+    return f"{candidate}.pcm"
 
 
 def cleanup_paths(*paths: str | None) -> None:
@@ -236,6 +333,66 @@ def convert_audio() -> tuple:
         cleanup_paths(input_path, output_path)
 
 
+@app.route("/api/tts/batch-pcm", methods=["POST"])
+def text_to_speech_batch_pcm() -> tuple:
+    data = request.get_json(silent=True)
+    if not data:
+        return jsonify({"error": "JSON body is required"}), 400
+
+    try:
+        if data.get("items") is not None:
+            batch_items = parse_batch_items(data.get("items"))
+        else:
+            texts = parse_batch_texts(data.get("texts"))
+            batch_items = [{"name": "", "text": text} for text in texts]
+    except ValueError as exc:
+        return jsonify({"error": str(exc)}), 400
+
+    try:
+        sample_rate = parse_sample_rate(data.get("sample_rate"), DEFAULT_SAMPLE_RATE)
+    except ValueError as exc:
+        return jsonify({"error": str(exc)}), 400
+
+    voice = str(data.get("voice", "zh-CN-XiaoxiaoNeural"))
+    rate = str(data.get("rate", "+0%"))
+
+    archive_buffer = BytesIO()
+
+    try:
+        with zipfile.ZipFile(archive_buffer, "w", compression=zipfile.ZIP_DEFLATED) as archive:
+            manifest_lines: list[str] = []
+            used_names: set[str] = set()
+
+            for index, item in enumerate(batch_items, start=1):
+                text = item["text"]
+                source_mp3_path = None
+                pcm_path = None
+                try:
+                    source_mp3_path = generate_tts_with_retry(text, voice, rate)
+                    pcm_path = f"{source_mp3_path}.pcm"
+                    convert_to_pcm(source_mp3_path, pcm_path, sample_rate)
+
+                    pcm_filename = build_pcm_filename(item.get("name", ""), index, used_names)
+                    archive.writestr(pcm_filename, read_binary(pcm_path))
+                    manifest_lines.append(f"{pcm_filename}\t{text}")
+                except Exception as exc:
+                    raise RuntimeError(f"line {index} failed: {exc}") from exc
+                finally:
+                    cleanup_paths(source_mp3_path, pcm_path)
+
+            archive.writestr("manifest.txt", "\n".join(manifest_lines))
+
+        archive_buffer.seek(0)
+        return send_file(
+            archive_buffer,
+            mimetype="application/zip",
+            as_attachment=True,
+            download_name=f"tts_batch_{sample_rate}hz.zip",
+        )
+    except Exception as exc:
+        return jsonify({"error": str(exc)}), 500
+
+
 async def generate_tts(text: str, voice: str, rate: str) -> str:
     communicate = edge_tts.Communicate(text, voice, rate=rate)
 
@@ -244,6 +401,20 @@ async def generate_tts(text: str, voice: str, rate: str) -> str:
 
     await communicate.save(output_path)
     return output_path
+
+
+def generate_tts_with_retry(text: str, voice: str, rate: str, retries: int = 2) -> str:
+    last_exc: Exception | None = None
+    for attempt in range(1, retries + 1):
+        try:
+            return asyncio.run(generate_tts(text, voice, rate))
+        except Exception as exc:
+            last_exc = exc
+            if attempt < retries:
+                time.sleep(0.5 * attempt)
+
+    assert last_exc is not None
+    raise last_exc
 
 
 def convert_to_pcm(input_path: str, output_path: str, sample_rate: int) -> None:
