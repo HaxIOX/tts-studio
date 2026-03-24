@@ -484,8 +484,10 @@
                                         >
                                             <option value="48000">48k (DVD)</option>
                                             <option value="44100">44.1k (CD)</option>
+                                            <option value="32000">32k (Mid Hi-Fi)</option>
                                             <option value="22050">22k (Radio)</option>
                                             <option value="16000">16k (VoIP)</option>
+                                            <option value="12000">12k (Low BW)</option>
                                             <option value="8000">8k (Phone)</option>
                                         </select>
                                     </div>

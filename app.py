@@ -51,9 +51,11 @@ VOICE_PRESETS: list[dict[str, str]] = [
 SAMPLE_RATES: list[dict[str, int | str]] = [
     {"value": 48000, "label": "48000 Hz (DVD)"},
     {"value": 44100, "label": "44100 Hz (CD)"},
+    {"value": 32000, "label": "32000 Hz (Mid Hi-Fi)"},
     {"value": 22050, "label": "22050 Hz (Radio)"},
     {"value": 24000, "label": "24000 Hz (Default)"},
     {"value": 16000, "label": "16000 Hz (VoIP)"},
+    {"value": 12000, "label": "12000 Hz (Low BW)"},
     {"value": 8000, "label": "8000 Hz (Phone)"},
 ]
 
